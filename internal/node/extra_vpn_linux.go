@@ -81,19 +81,29 @@ func (m *extraVPNManager) assetName(name string) (string, string) {
 }
 
 func (m *extraVPNManager) installAsset(name, destination string, minSize, maxSize int) error {
-	if fileExists(destination) {
-		return nil
-	}
 	base, asset := m.assetName(name)
-	body, err := download(base+asset, 10*time.Minute)
+	return installAssetFromBase(base, asset, name, destination, minSize, maxSize, download)
+}
+
+func installAssetFromBase(base, asset, name, destination string, minSize, maxSize int, fetchFn func(string, time.Duration) ([]byte, error)) error {
+	checksum, checksumErr := fetchFn(base+asset+".sha256", 15*time.Second)
+	if fileExists(destination) {
+		if checksumErr != nil {
+			return nil
+		}
+		if want := strings.Fields(string(checksum)); len(want) > 0 {
+			if current, err := fileSHA256(destination); err == nil && strings.EqualFold(want[0], current) {
+				return nil
+			}
+		}
+	} else if checksumErr != nil {
+		return fmt.Errorf("download %s checksum: %w", name, checksumErr)
+	}
+	want := strings.Fields(string(checksum))
+	body, err := fetchFn(base+asset, 10*time.Minute)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", name, err)
 	}
-	checksum, err := download(base+asset+".sha256", 30*time.Second)
-	if err != nil {
-		return fmt.Errorf("download %s checksum: %w", name, err)
-	}
-	want := strings.Fields(string(checksum))
 	sum := sha256.Sum256(body)
 	if len(want) == 0 || !strings.EqualFold(want[0], hex.EncodeToString(sum[:])) {
 		return fmt.Errorf("%s checksum mismatch", name)
@@ -102,6 +112,15 @@ func (m *extraVPNManager) installAsset(name, destination string, minSize, maxSiz
 		return fmt.Errorf("%s has an unexpected size", name)
 	}
 	return writeFileAtomic(destination, body, 0o700)
+}
+
+func fileSHA256(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (m *extraVPNManager) installAccelBundle() error {
