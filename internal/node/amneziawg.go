@@ -202,11 +202,7 @@ func awgObfuscationLines(settings map[string]any) []string {
 	for _, item := range []struct{ name, key string }{{"H1", "h1"}, {"H2", "h2"}, {"H3", "h3"}, {"H4", "h4"}} {
 		value := text(item.key)
 		if value == "" {
-			if num, ok := settings[item.key].(float64); ok {
-				value = strconv.FormatInt(int64(num), 10)
-			} else {
-				value = strconv.Itoa(intSetting(settings, item.key, 0))
-			}
+			value = strconv.Itoa(intSetting(settings, item.key, 0))
 		}
 		lines = append(lines, item.name+" = "+value)
 	}

@@ -1301,12 +1301,54 @@ func tailOVFile(path string, limit int) string {
 
 func firstString(values ...any) string {
 	for _, value := range values {
-		text := strings.TrimSpace(fmt.Sprint(value))
-		if text != "" && text != "<nil>" {
+		text := scalarString(value)
+		if text != "" {
 			return text
 		}
 	}
 	return ""
+}
+
+func scalarString(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(typed)
+	case []byte:
+		return strings.TrimSpace(string(typed))
+	case fmt.Stringer:
+		return strings.TrimSpace(typed.String())
+	case int:
+		return strconv.Itoa(typed)
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	case uint:
+		return strconv.FormatUint(uint64(typed), 10)
+	case uint64:
+		return strconv.FormatUint(typed, 10)
+	case float64:
+		if float64(int64(typed)) == typed {
+			return strconv.FormatInt(int64(typed), 10)
+		}
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case float32:
+		if float32(int64(typed)) == typed {
+			return strconv.FormatInt(int64(typed), 10)
+		}
+		return strconv.FormatFloat(float64(typed), 'f', -1, 32)
+	case bool:
+		if typed {
+			return "true"
+		}
+		return "false"
+	default:
+		text := strings.TrimSpace(fmt.Sprint(typed))
+		if text == "<nil>" {
+			return ""
+		}
+		return text
+	}
 }
 
 func stringList(value any) []string {
