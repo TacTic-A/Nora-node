@@ -15,7 +15,7 @@ FROM debian:bookworm-slim AS xray
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip bash \
-    && curl -L https://raw.githubusercontent.com/norapanel/Nora/master/scripts/nora/install_latest_xray.sh | bash \
+    && curl -L https://raw.githubusercontent.com/TacTic-A/Nora/master/scripts/nora/install_latest_xray.sh | bash \
     && rm -rf /var/lib/apt/lists/*
 
 FROM debian:bookworm-slim
