@@ -27,3 +27,10 @@ go run ./tools/build
 go run ./tools/smoke
 go test ./...
 ```
+
+
+## Node-initiated management
+
+Use **Management connection** in the master panel to select the node-to-master direction and its optional proxy. On an existing connection, the master can enroll the node automatically.
+
+For a node with no incoming management access, run `nora-node --control-certificate` using the service's data directory. Register the public certificate in the panel, download the bootstrap, and protect the bootstrap file with mode `0600`. Set `NORA_CONTROL_BOOTSTRAP` to its path and set `NORA_CONTROL_REVERSE_ONLY=true` to disable the local management listener. The regular gRPC certificate files are required in both modes. See the [master setup guide](https://github.com/TacTic-A/Nora/blob/dev/docs/node-control-transport.md).
