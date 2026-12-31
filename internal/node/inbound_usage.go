@@ -27,6 +27,9 @@ type directionalCounters struct {
 
 func canonicalRuntimeInboundTag(tag string) string {
 	tag = strings.TrimSpace(tag)
+	if xray.IsInternalProbeInboundTag(tag) {
+		return ""
+	}
 	for _, prefix := range runtimeTunnelInboundPrefixes {
 		if rest, ok := strings.CutPrefix(tag, prefix); ok {
 			if rest = strings.TrimSpace(rest); rest != "" {

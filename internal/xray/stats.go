@@ -112,7 +112,7 @@ func inboundStatsFromCounters(stats []*statscommand.Stat) []InboundStat {
 			continue
 		}
 		tag, link, ok := parseInboundStatName(stat.GetName())
-		if !ok || strings.EqualFold(tag, "api") || strings.EqualFold(tag, "API_INBOUND") {
+		if !ok || strings.EqualFold(tag, "api") || strings.EqualFold(tag, "API_INBOUND") || IsInternalProbeInboundTag(tag) {
 			continue
 		}
 		item := byTag[tag]
@@ -173,7 +173,7 @@ func userStatsFromCounters(stats []*statscommand.Stat) []UserStat {
 			continue
 		}
 		uid, inboundTag, link, ok := parseUserStatCounter(stat.GetName())
-		if !ok {
+		if !ok || IsInternalProbeInboundTag(inboundTag) || IsInternalProbeUser(uid) {
 			continue
 		}
 		key := userKey{uid: uid, inboundTag: inboundTag}

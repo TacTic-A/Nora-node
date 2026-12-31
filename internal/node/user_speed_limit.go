@@ -172,6 +172,9 @@ func userSpeedLimitProtocol(outbound map[string]any) string {
 }
 
 func userSpeedLimitCloneable(rule map[string]any, byTag map[string]map[string]any) (string, bool) {
+	if xray.IsInternalProbeRule(rule) {
+		return "", false
+	}
 	if _, ok := rule["balancerTag"]; ok {
 		return "", false
 	}

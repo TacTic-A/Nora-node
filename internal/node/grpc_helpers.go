@@ -24,6 +24,14 @@ func (api *grpcAPI) PublicIPs(ctx context.Context, _ *nodev1.PublicIPsRequest) (
 	}, nil
 }
 
+var liveOutboundProbeAPIFactory = func(apiPort int) (xray.LiveInboundAPI, error) {
+	return xray.SharedAPI(apiPort)
+}
+
+var serverCoreRunning = func(s *Server) bool {
+	return s != nil && s.core != nil && s.core.Started()
+}
+
 func (api *grpcAPI) TestOutbound(ctx context.Context, req *nodev1.OutboundTestRequest) (*nodev1.OutboundTestResponse, error) {
 	var allOutbounds []map[string]any
 	rawOutbounds := strings.TrimSpace(req.GetAllOutboundsJson())
@@ -33,7 +41,7 @@ func (api *grpcAPI) TestOutbound(ctx context.Context, req *nodev1.OutboundTestRe
 	if err := json.Unmarshal([]byte(rawOutbounds), &allOutbounds); err != nil {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("invalid all_outbounds_json: %v", err))
 	}
-	result := api.server.core.TestOutbound(
+	result := api.server.testOutbound(
 		ctx,
 		req.GetOutboundTag(),
 		req.GetOutboundProtocol(),
@@ -51,6 +59,50 @@ func (api *grpcAPI) TestOutbound(ctx context.Context, req *nodev1.OutboundTestRe
 		Port:       int32(result.Port),
 		Output:     result.Output,
 	}, nil
+}
+
+func (s *Server) testOutbound(ctx context.Context, outboundTag string, outboundProtocol string, allOutbounds []map[string]any, testURL string, testType string) xray.OutboundTestResult {
+	normalizedType := strings.ToLower(strings.TrimSpace(testType))
+	if normalizedType == "" || normalizedType == "http" {
+		normalizedType = "latency"
+	}
+	normalizedProtocol := strings.ToLower(strings.TrimSpace(outboundProtocol))
+	if normalizedType == "latency" &&
+		normalizedProtocol != "freedom" &&
+		normalizedProtocol != "blackhole" &&
+		!strings.EqualFold(strings.TrimSpace(outboundTag), "direct") &&
+		!strings.EqualFold(strings.TrimSpace(outboundTag), "blocked") {
+		liveRunning := serverCoreRunning(s)
+		plan, err := xray.PlanWireGuardOutboundTest(outboundTag, allOutbounds, s.currentConfigDocument(), liveRunning)
+		if err == nil && plan.UsesWireGuard {
+			if plan.LiveProbeTag != "" {
+				api, apiErr := liveOutboundProbeAPIFactory(s.settings.XrayAPIPort)
+				if apiErr != nil {
+					return xray.OutboundTestResult{
+						Success:  false,
+						Error:    "Failed to connect to running Xray API for live WireGuard test",
+						TestType: "latency",
+					}
+				}
+				return s.core.TestLiveOutbound(ctx, api, plan.LiveProbeTag, testURL)
+			}
+			if plan.KeyCollision {
+				if plan.HasRoutingScript {
+					return xray.OutboundTestResult{
+						Success:  false,
+						Error:    "Cannot run live latency test for an active WireGuard outbound while a custom routing script is enabled. Use ICMP test instead.",
+						TestType: "latency",
+					}
+				}
+				return xray.OutboundTestResult{
+					Success:  false,
+					Error:    "This WireGuard key is already active in the running Xray configuration with different settings. Save and apply the configuration first to test it safely without interrupting the active tunnel.",
+					TestType: "latency",
+				}
+			}
+		}
+	}
+	return s.core.TestOutbound(ctx, outboundTag, outboundProtocol, allOutbounds, testURL, testType)
 }
 
 func (api *grpcAPI) TestRoute(ctx context.Context, req *nodev1.RouteTestRequest) (*nodev1.RouteTestResponse, error) {

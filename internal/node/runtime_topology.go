@@ -213,10 +213,12 @@ func (s *Server) applyRuntimeTopologyDelta(ctx context.Context, configJSON strin
 	if err != nil {
 		return nil, false
 	}
+	cachedCfg.ApplyLiveOutboundProbeRules()
 	incomingCfg, err := xray.NewConfig(configJSON, grpcPeerIP(ctx), s.settings)
 	if err != nil {
 		return nil, false
 	}
+	incomingCfg.ApplyLiveOutboundProbeRules()
 	delta, ok := runtimeTopologyDeltaFor(cachedCfg.Document(), incomingCfg.Document())
 	if !ok {
 		return nil, false

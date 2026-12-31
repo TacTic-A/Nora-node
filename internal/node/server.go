@@ -679,6 +679,7 @@ func (s *Server) startCachedConfig(restart bool) (resultErr error) {
 		}
 		return err
 	}
+	cfg.ApplyLiveOutboundProbeRules()
 	prepareTProxyConfig(cfg)
 	if restart {
 		err = s.core.Restart(cfg)

@@ -174,6 +174,9 @@ func (c *Config) filterInbounds() {
 		if inbound["tag"] == "API_INBOUND" {
 			continue
 		}
+		if tag, _ := inbound["tag"].(string); IsInternalProbeInboundTag(tag) {
+			continue
+		}
 		if len(allowed) > 0 {
 			tag, _ := inbound["tag"].(string)
 			if _, ok := allowed[tag]; !ok {
@@ -200,7 +203,7 @@ func (c *Config) filterAPIRoutes() {
 	filtered := make([]any, 0, len(rules))
 	for _, item := range rules {
 		rule, ok := item.(map[string]any)
-		if !ok || rule["outboundTag"] != apiTag {
+		if !ok || (rule["outboundTag"] != apiTag && !IsInternalProbeRule(rule)) {
 			filtered = append(filtered, item)
 		}
 	}

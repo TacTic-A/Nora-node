@@ -1141,6 +1141,7 @@ func (s *Server) grpcConfig(ctx context.Context, req *nodev1.RuntimeConfigReques
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "failed to decode config: "+err.Error())
 	}
+	cfg.ApplyLiveOutboundProbeRules()
 	return cfg, nil
 }
 
@@ -1352,6 +1353,16 @@ func (s *Server) setLastConfig(cfg *xray.Config) {
 	s.mu.Unlock()
 }
 
+func (s *Server) currentConfigDocument() map[string]any {
+	s.mu.Lock()
+	cfg := s.lastConfig
+	s.mu.Unlock()
+	if cfg == nil {
+		return nil
+	}
+	return cfg.Document()
+}
+
 func (s *Server) grpcAction(operationID string, accepted bool, message string) *nodev1.RuntimeActionResponse {
 	return &nodev1.RuntimeActionResponse{
 		OperationId: operationID,
@@ -1394,6 +1405,7 @@ func (s *Server) grpcRuntimeState(message string) *nodev1.RuntimeState {
 			"usage_bundle",
 			"usage_buffered_preview",
 			"grpc_gzip",
+			"safe_wireguard_outbound_test",
 		},
 		AppliedRevision:  s.appliedRevision(),
 		ProtocolStatuses: s.protocolStatuses(),

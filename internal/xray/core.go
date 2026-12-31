@@ -12,15 +12,23 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
+type keyLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
 type Core struct {
 	lifecycleMu    sync.Mutex
 	testSlotsOnce  sync.Once
 	testSlots      chan struct{}
+	keyLocksMu     sync.Mutex
+	keyLocks       map[string]*keyLockEntry
 	mu             sync.Mutex
 	executablePath string
 	assetsPath     string
@@ -47,6 +55,76 @@ func (c *Core) acquireTestRuntime(ctx context.Context) (func(), bool) {
 	case <-ctx.Done():
 		return nil, false
 	}
+}
+
+func (c *Core) acquireKeyLocks(ctx context.Context, keys []string) (func(), bool) {
+	if len(keys) == 0 {
+		return func() {}, true
+	}
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, key)
+	}
+	if len(unique) == 0 {
+		return func() {}, true
+	}
+	// Deterministic sorted order prevents deadlocks when multiple keys are locked.
+	sort.Strings(unique)
+
+	c.keyLocksMu.Lock()
+	if c.keyLocks == nil {
+		c.keyLocks = make(map[string]*keyLockEntry)
+	}
+	entries := make([]*keyLockEntry, len(unique))
+	for i, key := range unique {
+		entry := c.keyLocks[key]
+		if entry == nil {
+			entry = &keyLockEntry{ch: make(chan struct{}, 1)}
+			c.keyLocks[key] = entry
+		}
+		entry.refs++
+		entries[i] = entry
+	}
+	c.keyLocksMu.Unlock()
+
+	releaseEntries := func(acquired int) {
+		for i := acquired - 1; i >= 0; i-- {
+			<-entries[i].ch
+		}
+		c.keyLocksMu.Lock()
+		for i, key := range unique {
+			entries[i].refs--
+			if entries[i].refs == 0 && c.keyLocks[key] == entries[i] {
+				delete(c.keyLocks, key)
+			}
+		}
+		c.keyLocksMu.Unlock()
+	}
+
+	for i, entry := range entries {
+		select {
+		case entry.ch <- struct{}{}:
+		case <-ctx.Done():
+			releaseEntries(i)
+			return nil, false
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			releaseEntries(len(entries))
+		})
+	}, true
 }
 
 func NewCore(executablePath, assetsPath string, debug bool) (*Core, error) {

@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
@@ -18,7 +16,6 @@ import (
 	"time"
 
 	appconfig "github.com/norapanel/nora-node/internal/config"
-	"golang.org/x/net/proxy"
 )
 
 const DefaultOutboundTestURL = "https://www.google.com/generate_204"
@@ -43,9 +40,15 @@ type RouteTestRun struct {
 }
 
 func (c *Core) TestRoute(ctx context.Context, rawConfig string, inboundTag string, testURL string, request RouteTestRequest) RouteTestRun {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	testURL = strings.TrimSpace(testURL)
 	if testURL == "" {
 		testURL = DefaultOutboundTestURL
+	}
+	if err := validateRouteTestURL(testURL); err != nil {
+		return RouteTestRun{OutboundTestResult: OutboundTestResult{Error: err.Error(), TestType: "latency"}}
 	}
 	release, ok := c.acquireTestRuntime(ctx)
 	if !ok {
@@ -64,7 +67,11 @@ func (c *Core) TestRoute(ctx context.Context, rawConfig string, inboundTag strin
 	}
 	_ = listener.Close()
 
-	configJSON, err := buildRouteTestConfig(rawConfig, inboundTag, socksPort, apiPort)
+	socksUser, socksPass, err := generateProbeCredentials()
+	if err != nil {
+		return RouteTestRun{OutboundTestResult: OutboundTestResult{Error: "Failed to prepare route test credentials", TestType: "latency"}}
+	}
+	configJSON, err := buildRouteTestConfigWithAuth(rawConfig, inboundTag, socksPort, apiPort, socksUser, socksPass)
 	if err != nil {
 		return RouteTestRun{OutboundTestResult: OutboundTestResult{Error: err.Error(), TestType: "latency"}}
 	}
@@ -105,10 +112,10 @@ func (c *Core) TestRoute(ctx context.Context, rawConfig string, inboundTag strin
 		case <-time.After(2 * time.Second):
 		}
 	}()
-	if ready, errText := waitForPort(done, socksPort, 3*time.Second); !ready {
+	if ready, errText := waitForPortContext(ctx, done, socksPort, 3*time.Second); !ready {
 		return RouteTestRun{OutboundTestResult: OutboundTestResult{Error: errText, TestType: "latency"}}
 	}
-	if ready, errText := waitForPort(done, apiPort, 3*time.Second); !ready {
+	if ready, errText := waitForPortContext(ctx, done, apiPort, 3*time.Second); !ready {
 		return RouteTestRun{OutboundTestResult: OutboundTestResult{Error: errText, TestType: "latency"}}
 	}
 
@@ -121,7 +128,7 @@ func (c *Core) TestRoute(ctx context.Context, rawConfig string, inboundTag strin
 		routingAPI.Close()
 	}
 	run := RouteTestRun{Matched: selected.Matched, OutboundTag: selected.OutboundTag, GroupTags: selected.GroupTags}
-	delay, statusCode, err := measureSocksDelay(socksPort, testURL)
+	delay, statusCode, err := measureSocksDelayWithAuth(ctx, socksPort, socksUser, socksPass, testURL)
 	if err != nil {
 		run.OutboundTestResult = OutboundTestResult{Error: "Request failed", TestType: "latency"}
 		return run
@@ -132,6 +139,10 @@ func (c *Core) TestRoute(ctx context.Context, rawConfig string, inboundTag strin
 }
 
 func buildRouteTestConfig(rawConfig string, inboundTag string, socksPort int, apiPort int) ([]byte, error) {
+	return buildRouteTestConfigWithAuth(rawConfig, inboundTag, socksPort, apiPort, "", "")
+}
+
+func buildRouteTestConfigWithAuth(rawConfig string, inboundTag string, socksPort int, apiPort int, username string, password string) ([]byte, error) {
 	data := map[string]any{}
 	if err := json.Unmarshal([]byte(rawConfig), &data); err != nil {
 		return nil, errors.New("invalid Xray config")
@@ -156,13 +167,22 @@ func buildRouteTestConfig(rawConfig string, inboundTag string, socksPort int, ap
 	if inboundTag == "" {
 		inboundTag = "route-test"
 	}
+	socksSettings := map[string]any{"auth": "noauth", "udp": false, "userLevel": outboundProbeUserLevel}
+	if username != "" && password != "" {
+		socksSettings = map[string]any{
+			"auth":      "password",
+			"accounts":  []map[string]any{{"user": username, "pass": password}},
+			"udp":       false,
+			"userLevel": outboundProbeUserLevel,
+		}
+	}
 	data["log"] = map[string]any{"loglevel": "warning", "access": "none", "error": "none", "dnsLog": false}
 	data["inbounds"] = []any{map[string]any{
 		"tag":      inboundTag,
 		"listen":   "127.0.0.1",
 		"port":     socksPort,
 		"protocol": "socks",
-		"settings": map[string]any{"auth": "noauth", "udp": false},
+		"settings": socksSettings,
 		"sniffing": map[string]any{"enabled": true, "destOverride": []any{"http", "tls", "quic"}},
 	}}
 	prepared, err := json.Marshal(data)
@@ -177,6 +197,9 @@ func buildRouteTestConfig(rawConfig string, inboundTag string, socksPort int, ap
 }
 
 func (c *Core) TestOutbound(ctx context.Context, outboundTag string, outboundProtocol string, allOutbounds []map[string]any, testURL string, testType string) OutboundTestResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	outboundTag = strings.TrimSpace(outboundTag)
 	outboundProtocol = strings.ToLower(strings.TrimSpace(outboundProtocol))
 	testType = normalizeOutboundTestType(testType)
@@ -200,13 +223,34 @@ func (c *Core) TestOutbound(ctx context.Context, outboundTag string, outboundPro
 		}
 		return measureOutboundICMP(target)
 	}
+	if err := validateOutboundTestURLFunc(testURL); err != nil {
+		return OutboundTestResult{Success: false, Error: err.Error(), TestType: testType}
+	}
 	if outboundProtocol == "freedom" || strings.EqualFold(outboundTag, "direct") {
-		delay, statusCode, err := measureDirectDelay(testURL)
+		delay, statusCode, err := measureDirectDelay(ctx, testURL)
 		if err != nil {
 			return OutboundTestResult{Success: false, Error: "Direct request failed", TestType: testType}
 		}
 		return OutboundTestResult{Success: true, Delay: delay, StatusCode: statusCode, TestType: testType}
 	}
+
+	selectedOutbounds, err := selectOutboundTestOutbounds(outboundTag, allOutbounds)
+	if err != nil {
+		return OutboundTestResult{Success: false, Error: "Outbound test failed", TestType: testType}
+	}
+	wgKeyHashes := WireGuardKeyHashesInOutbounds(selectedOutbounds)
+	if len(wgKeyHashes) > 0 {
+		lockKeys := make([]string, len(wgKeyHashes))
+		for i, hash := range wgKeyHashes {
+			lockKeys[i] = "wgkey:" + hash
+		}
+		releaseKeys, ok := c.acquireKeyLocks(ctx, lockKeys)
+		if !ok {
+			return OutboundTestResult{Success: false, Error: "Outbound test queue timed out", TestType: testType}
+		}
+		defer releaseKeys()
+	}
+
 	release, ok := c.acquireTestRuntime(ctx)
 	if !ok {
 		return OutboundTestResult{Success: false, Error: "Outbound test queue timed out", TestType: testType}
@@ -219,7 +263,11 @@ func (c *Core) TestOutbound(ctx context.Context, outboundTag string, outboundPro
 	}
 	_ = listener.Close()
 
-	config, err := buildOutboundTestConfig(outboundTag, allOutbounds, port)
+	socksUser, socksPass, err := generateProbeCredentials()
+	if err != nil {
+		return OutboundTestResult{Success: false, Error: "Failed to prepare outbound test credentials", TestType: testType}
+	}
+	config, err := buildOutboundTestConfigWithAuth(outboundTag, allOutbounds, port, socksUser, socksPass)
 	if err != nil {
 		return OutboundTestResult{Success: false, Error: "Outbound test failed", TestType: testType}
 	}
@@ -248,6 +296,7 @@ func (c *Core) TestOutbound(ctx context.Context, outboundTag string, outboundPro
 	}
 
 	if _, err := stdin.Write(configJSON); err != nil {
+		stopTestProcess(cmd, nil)
 		return OutboundTestResult{Success: false, Error: "Outbound test failed", TestType: testType}
 	}
 	_ = stdin.Close()
@@ -264,11 +313,11 @@ func (c *Core) TestOutbound(ctx context.Context, outboundTag string, outboundPro
 		case <-time.After(2 * time.Second):
 		}
 	}()
-	if ready, errText := waitForPort(done, port, 3*time.Second); !ready {
+	if ready, errText := waitForPortContext(ctx, done, port, 3*time.Second); !ready {
 		return OutboundTestResult{Success: false, Error: errText, TestType: testType}
 	}
 
-	delay, statusCode, err := measureSocksDelay(port, testURL)
+	delay, statusCode, err := measureSocksDelayWithAuth(ctx, port, socksUser, socksPass, testURL)
 	if err != nil {
 		return OutboundTestResult{Success: false, Error: "Request failed", TestType: testType}
 	}
@@ -467,6 +516,10 @@ func firstNonEmptyString(values ...string) string {
 }
 
 func buildOutboundTestConfig(outboundTag string, allOutbounds []map[string]any, testPort int) (map[string]any, error) {
+	return buildOutboundTestConfigWithAuth(outboundTag, allOutbounds, testPort, "", "")
+}
+
+func buildOutboundTestConfigWithAuth(outboundTag string, allOutbounds []map[string]any, testPort int, username string, password string) (map[string]any, error) {
 	testOutbounds, err := selectOutboundTestOutbounds(outboundTag, allOutbounds)
 	if err != nil {
 		return nil, err
@@ -491,6 +544,15 @@ func buildOutboundTestConfig(outboundTag string, allOutbounds []map[string]any, 
 		}
 		outbounds = append(outbounds, cloned)
 	}
+	socksSettings := map[string]any{"auth": "noauth", "udp": false, "userLevel": outboundProbeUserLevel}
+	if username != "" && password != "" {
+		socksSettings = map[string]any{
+			"auth":      "password",
+			"accounts":  []map[string]any{{"user": username, "pass": password}},
+			"udp":       false,
+			"userLevel": outboundProbeUserLevel,
+		}
+	}
 	return map[string]any{
 		"log": map[string]any{
 			"loglevel": "warning",
@@ -504,7 +566,7 @@ func buildOutboundTestConfig(outboundTag string, allOutbounds []map[string]any, 
 				"listen":   "127.0.0.1",
 				"port":     testPort,
 				"protocol": "socks",
-				"settings": map[string]any{"auth": "noauth", "udp": true},
+				"settings": socksSettings,
 			},
 		},
 		"outbounds": outbounds,
@@ -544,8 +606,7 @@ func selectOutboundTestOutbounds(outboundTag string, allOutbounds []map[string]a
 		}
 		seen[tag] = struct{}{}
 		selected = append(selected, outbound)
-		proxySettings, _ := outbound["proxySettings"].(map[string]any)
-		tag = strings.TrimSpace(stringFromMap(proxySettings, "tag"))
+		tag = outboundNextHopTag(outbound)
 	}
 	return selected, nil
 }
@@ -563,10 +624,15 @@ func findAvailablePort() (int, net.Listener, error) {
 	return addr.Port, listener, nil
 }
 
-func waitForPort(done <-chan struct{}, port int, timeout time.Duration) (bool, string) {
+func waitForPortContext(ctx context.Context, done <-chan struct{}, port int, timeout time.Duration) (bool, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
+		case <-ctx.Done():
+			return false, "Outbound test canceled"
 		case <-done:
 			return false, "Xray test instance exited before it was ready"
 		default:
@@ -576,49 +642,15 @@ func waitForPort(done <-chan struct{}, port int, timeout time.Duration) (bool, s
 			_ = conn.Close()
 			return true, ""
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return false, "Outbound test canceled"
+		case <-done:
+			return false, "Xray test instance exited before it was ready"
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return false, "Xray test instance did not become ready"
-}
-
-func measureDirectDelay(testURL string) (int64, int, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	return measureHTTPDelay(client, testURL)
-}
-
-func measureSocksDelay(port int, testURL string) (int64, int, error) {
-	dialer, err := proxy.SOCKS5("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), nil, proxy.Direct)
-	if err != nil {
-		return 0, 0, err
-	}
-	contextDialer, ok := dialer.(proxy.ContextDialer)
-	if !ok {
-		return 0, 0, errors.New("SOCKS5 dialer does not support contexts")
-	}
-	transport := &http.Transport{
-		DialContext: contextDialer.DialContext,
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
-	return measureHTTPDelay(client, testURL)
-}
-
-func measureHTTPDelay(client *http.Client, testURL string) (int64, int, error) {
-	warmup, err := client.Get(testURL)
-	if err != nil {
-		return 0, 0, err
-	}
-	_, _ = io.Copy(io.Discard, warmup.Body)
-	_ = warmup.Body.Close()
-
-	start := time.Now()
-	response, err := client.Get(testURL)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, response.Body)
-	return time.Since(start).Milliseconds(), response.StatusCode, nil
 }
 
 func stopTestProcess(cmd *exec.Cmd, done <-chan struct{}) {

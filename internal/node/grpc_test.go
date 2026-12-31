@@ -264,7 +264,7 @@ func TestGRPCServerAcceptsMutualTLSClient(t *testing.T) {
 		metrics.GetMemoryTotal(),
 	)
 
-	for _, capability := range []string{"ip_scope_lookup", "usage_bundle", "grpc_gzip"} {
+	for _, capability := range []string{"ip_scope_lookup", "usage_bundle", "grpc_gzip", "safe_wireguard_outbound_test"} {
 		if !slices.Contains(hello.GetRuntime().GetCapabilities(), capability) {
 			t.Fatalf("hello capabilities %v do not advertise %s", hello.GetRuntime().GetCapabilities(), capability)
 		}
